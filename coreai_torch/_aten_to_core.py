@@ -2444,6 +2444,66 @@ def replace_softmax(
     return coreai.softmax(x, dim + x.type.rank if dim < 0 else dim)
 
 
+def replace_softplus(
+    values_map: dict[str, Value], node: fx.Node, loc: Location
+) -> Value:
+    """Numerically stable softplus: max(x, 0) + log(1 + exp(-|x|)).
+
+    The naive ``log(1 + exp(x))`` overflows in fp16 for x > ~11.09.
+    Since ``-|x| <= 0``, ``exp(-|x|)`` is bounded in (0, 1] — no overflow
+    is possible in any precision.
+    """
+    x = _get_operand(values_map, node, 0)
+    ele_type = x.type.element_type
+    zero = coreai.constant(0, dtype=ele_type)
+    one = coreai.constant(1, dtype=ele_type)
+    neg_abs_x = coreai.neg(coreai.abs_(x))
+    log_term = coreai.log(coreai.broadcasting_add(one, coreai.exp(neg_abs_x)))
+    return coreai.broadcasting_add(coreai.broadcasting_maximum(x, zero), log_term)
+
+
+def replace_mish(
+    values_map: dict[str, Value], node: fx.Node, loc: Location
+) -> Value:
+    """Mish activation: x * tanh(softplus(x)), using stable softplus.
+
+    Without the stable softplus decomposition, ``exp(x)`` inside softplus
+    overflows in fp16 for x > ~11.09, causing mish to collapse to zero.
+    """
+    x = _get_operand(values_map, node, 0)
+    ele_type = x.type.element_type
+    zero = coreai.constant(0, dtype=ele_type)
+    one = coreai.constant(1, dtype=ele_type)
+    neg_abs_x = coreai.neg(coreai.abs_(x))
+    stable_sp = coreai.broadcasting_add(
+        coreai.broadcasting_maximum(x, zero),
+        coreai.log(coreai.broadcasting_add(one, coreai.exp(neg_abs_x))),
+    )
+    return coreai.broadcasting_mul(x, coreai.tanh(stable_sp))
+
+
+def replace_logsumexp(
+    values_map: dict[str, Value], node: fx.Node, loc: Location
+) -> Value:
+    """Numerically stable logsumexp: max(x) + log(sum(exp(x - max(x)))).
+
+    The naive ``log(sum(exp(x)))`` overflows in fp16 when any element of x
+    exceeds ~11.09.  Shifting by ``max(x)`` ensures ``exp(x - max(x))``
+    is bounded in (0, 1], preventing overflow.  This is the same max-shift
+    pattern used by ``replace_log_softmax``.
+    """
+    x = _get_operand(values_map, node, 0)
+    dim = node.args[1]
+    dim = dim + x.type.rank if dim < 0 else dim
+    keepdim = node.args[2] if len(node.args) > 2 else False
+    max_x = coreai.reduce_max(x, [dim], keepdim=keepdim)
+    # Always keep dims for the shift subtraction, then squeeze later if needed.
+    max_x_keepdim = coreai.reduce_max(x, [dim], keepdim=True)
+    shifted = coreai.broadcasting_sub(x, max_x_keepdim)
+    sum_exp = coreai.reduce_sum(coreai.exp(shifted), [dim], keepdim=keepdim)
+    return coreai.broadcasting_add(max_x, coreai.log(sum_exp))
+
+
 def replace_squeeze_dims(
     values_map: dict[str, Value], node: fx.Node, loc: Location
 ) -> Value:
@@ -3402,6 +3462,7 @@ _aten_to_core_resolver: dict[str, Callable[..., Any]] = {
     "logical_not.default": replace_logical_not,
     "logical_or.default": replace_binary_logical_ops,
     "logical_xor.default": replace_binary_logical_ops,
+    "logsumexp.default": replace_logsumexp,
     "lt.Scalar": replace_binary_comparision_ops,
     "lt.Tensor": replace_binary_comparision_ops,
     "max_pool2d_with_indices.default": replace_maxpool2d_with_indices,
@@ -3413,6 +3474,7 @@ _aten_to_core_resolver: dict[str, Callable[..., Any]] = {
     "min.default": replace_min_default,
     "min.dim": replace_min_dim,
     "minimum.default": replace_binary_ops,
+    "mish.default": replace_mish,
     "mm.default": replace_mm,
     "mod.Scalar": replace_binary_ops,
     "mod.Tensor": replace_binary_ops,
@@ -3457,6 +3519,7 @@ _aten_to_core_resolver: dict[str, Callable[..., Any]] = {
     "sinh.default": replace_unary_ops,
     "slice.Tensor": replace_slice,
     "slice_scatter.default": replace_slice_scatter,
+    "softplus.default": replace_softplus,
     "split_with_sizes.default": replace_split_with_sizes,
     "squeeze.dims": replace_squeeze_dims,
     "sqrt.default": replace_unary_ops,

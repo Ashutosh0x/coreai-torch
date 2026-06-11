@@ -3687,6 +3687,96 @@ async def test_log_softmax(x: Tensor, dim: int, dynamic: bool) -> None:
     await validate_numerical_output(model=model, x=x, dynamic_shapes=dynamic_shapes)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "x",
+    [
+        torch.randn(2, 3),  # 2D basic
+        torch.randn(3, 4, 5),  # 3D
+        torch.tensor([-15.0, -5.0, 0.0, 5.0, 15.0]),  # Values near overflow
+    ],
+)
+async def test_softplus(x: Tensor, dynamic: bool) -> None:
+    """Test softplus activation: log(1 + exp(x)), using a numerically stable form.
+
+    The stable decomposition max(x, 0) + log(1 + exp(-|x|)) avoids fp16
+    overflow for large positive inputs.
+    """
+
+    class SoftplusModel(nn.Module):
+        def forward(self, x: Tensor) -> Tensor:
+            return torch.nn.functional.softplus(x)
+
+    model = SoftplusModel().eval()
+    dynamic_shapes = {"x": _all_dims_dynamic(x)} if dynamic else None
+    await validate_numerical_output(
+        model=model,
+        x=x,
+        dynamic_shapes=dynamic_shapes,
+        remove_decomps=[torch.ops.aten.softplus.default],
+    )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "x",
+    [
+        torch.randn(2, 3),  # 2D basic
+        torch.randn(3, 4, 5),  # 3D
+        torch.tensor([-15.0, -5.0, 0.0, 5.0, 15.0]),  # Values near overflow
+    ],
+)
+async def test_mish(x: Tensor, dynamic: bool) -> None:
+    """Test mish activation: x * tanh(softplus(x)).
+
+    Uses stable softplus internally to prevent fp16 overflow.
+    """
+
+    class MishModel(nn.Module):
+        def forward(self, x: Tensor) -> Tensor:
+            return torch.nn.functional.mish(x)
+
+    model = MishModel().eval()
+    dynamic_shapes = {"x": _all_dims_dynamic(x)} if dynamic else None
+    await validate_numerical_output(
+        model=model,
+        x=x,
+        dynamic_shapes=dynamic_shapes,
+        remove_decomps=[torch.ops.aten.mish.default],
+    )
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "x,dim",
+    [
+        (torch.randn(2, 3), 1),  # 2D, reduce along dim 1
+        (torch.randn(3, 4, 5), 2),  # 3D, reduce along last dim
+        (torch.randn(3, 4, 5), -1),  # 3D, negative dim
+        (torch.randn(8), 0),  # 1D
+    ],
+)
+async def test_logsumexp(x: Tensor, dim: int, dynamic: bool) -> None:
+    """Test logsumexp: log(sum(exp(x))), using the max-shift stable form.
+
+    The stable decomposition max(x) + log(sum(exp(x - max(x)))) avoids
+    fp16 overflow by ensuring exp arguments are in (-inf, 0].
+    """
+
+    class LogSumExpModel(nn.Module):
+        def forward(self, x: Tensor) -> Tensor:
+            return torch.logsumexp(x, dim=dim)
+
+    model = LogSumExpModel().eval()
+    dynamic_shapes = {"x": _all_dims_dynamic(x)} if dynamic else None
+    await validate_numerical_output(
+        model=model,
+        x=x,
+        dynamic_shapes=dynamic_shapes,
+        remove_decomps=[torch.ops.aten.logsumexp.default],
+    )
+
+
 @pytest.mark.parametrize("x", [torch.rand(2, 2)])
 @pytest.mark.parametrize("y", [torch.rand(2, 2)])
 @pytest.mark.parametrize("dynamic", [False, True])
